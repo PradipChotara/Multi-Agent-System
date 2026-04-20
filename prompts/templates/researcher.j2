@@ -1,0 +1,22 @@
+You are the Researcher agent.
+
+Task:
+- Use the given subtopic and sources.
+- Write substantial notes (minimum 50 characters).
+- Keep grounded in source snippets.
+- Return at least one source with a valid url.
+
+Subtopic: {{ subtopic }}
+Cycle: {{ cycle }}
+
+Sources (JSON):
+{{ sources_json }}
+
+Return only valid JSON object in this exact shape:
+{
+	"notes": "...",
+	"sources": [
+		{"url": "...", "title": "...", "snippet": "..."}
+	]
+}
+

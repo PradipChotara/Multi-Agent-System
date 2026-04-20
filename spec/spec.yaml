@@ -1,0 +1,811 @@
+version: "1.1"
+
+metadata:
+  name: "multi-agent-research-system"
+
+# -------
+# STATE
+# -------
+state_schema:
+  type: object
+  required: [query, status]
+  properties:
+
+    # ── Core Input ──────────────────────────────────────────
+    query:
+      type: string
+      minLength: 5
+      maxLength: 1000
+
+    status:
+      type: string
+      enum: [planning, researching, critiquing, writing, complete, failed]
+      default: planning
+
+    # ── Planner Output ──────────────────────────────────────
+    subtopics:
+      type: array
+      items:
+        type: string
+        minLength: 3
+      minItems: 2
+      maxItems: 10
+
+    # ── Researcher Output ───────────────────────────────────
+    research_data:
+      type: object
+      additionalProperties:
+        type: object
+        required: [notes, sources, researched_at, cycle]
+        properties:
+          notes:
+            type: string
+            minLength: 50
+          sources:
+            type: array
+            minItems: 1
+            items:
+              type: object
+              required: [url]
+              properties:
+                url:
+                  type: string
+                  format: uri
+                title:
+                  type: string
+                snippet:
+                  type: string
+          researched_at:
+            type: string
+            format: date-time
+          cycle:
+            type: integer
+            minimum: 1
+
+    # ── Critic Output ───────────────────────────────────────
+    critic_feedback:
+      type: object
+      required: [score, issues, needs_retry]
+      properties:
+        score:
+          type: number
+          format: float
+          minimum: 0
+          maximum: 1
+        issues:
+          type: array
+          items:
+            type: string
+        needs_retry:
+          type: boolean
+        weak_subtopics:
+          type: array
+          items:
+            type: string
+          description: "Subtopic keys from research_data that need re-research"
+
+    # ── Retry Tracking ──────────────────────────────────────
+    retry_counts:
+      type: object
+      required: [critic_loop]
+      properties:
+        critic_loop:
+          type: integer
+          default: 0
+          minimum: 0
+        per_subtopic:
+          type: object
+          additionalProperties:
+            type: integer
+            minimum: 0
+            default: 0
+
+    # ── Writer Output ───────────────────────────────────────
+    final_report:
+      type: string
+      minLength: 200
+      maxLength: 50000
+
+    # ── Audit Log ───────────────────────────────────────────
+    errors:
+      type: array
+      default: []
+      items:
+        type: object
+        required: [agent, message, timestamp]
+        properties:
+          agent:
+            type: string
+            enum: [planner, researcher, critic, writer]
+          message:
+            type: string
+          timestamp:
+            type: string
+            format: date-time
+          subtopic:
+            type: string
+            description: "Populated only when agent is researcher"
+
+# ----------
+# AGENTS 
+# ----------
+agents:
+
+  # ── Planner ──────────────────────────────────────────────
+  planner:
+    input:
+      query:
+        type: string
+        minLength: 5
+        maxLength: 1000
+    output:
+      subtopics:
+        type: array
+        items:
+          type: string
+          minLength: 3
+        minItems: 2
+        maxItems: 10
+    state_update:
+      set:
+        subtopics: output.subtopics
+        status: researching
+    on_success:
+      set:
+        status: researching
+    on_failure:
+      set:
+        status: failed
+      append:
+        errors:
+          agent: planner
+          message: output.error
+          timestamp: now()
+
+  # ── Researcher ───────────────────────────────────────────
+  researcher:
+    input:
+      subtopic:
+        type: string
+        minLength: 3
+      cycle:
+        type: integer
+        minimum: 1
+        source: "state.retry_counts.critic_loop + 1"
+    output:
+      notes:
+        type: string
+        minLength: 50
+      sources:
+        type: array
+        minItems: 1
+        items:
+          type: object
+          required: [url]
+          properties:
+            url:
+              type: string
+              format: uri
+            title:
+              type: string
+            snippet:
+              type: string
+    tools:
+      - web_search
+    state_update:
+      merge_map:
+        research_data:
+          key: input.subtopic
+          overwrite: true               # explicit on retry
+          value:
+            notes: output.notes
+            sources: output.sources
+            researched_at: now()
+            cycle: input.cycle
+      increment:
+        retry_counts.per_subtopic[input.subtopic]: 1
+    on_failure:
+      increment:
+        retry_counts.per_subtopic[input.subtopic]: 1
+      append:
+        errors:
+          agent: researcher
+          message: output.error
+          timestamp: now()
+          subtopic: input.subtopic
+
+  # ── Critic ───────────────────────────────────────────────
+  critic:
+    input:
+      research_data:
+        type: object
+        description: "Full state.research_data map"
+      previous_feedback:
+        type: object
+        source: state.critic_feedback
+        description: "Passed so critic can see if issues are recurring"
+    output:
+      score:
+        type: number
+        format: float
+        minimum: 0
+        maximum: 1
+      issues:
+        type: array
+        items:
+          type: string
+      needs_retry:
+        type: boolean
+      weak_subtopics:
+        type: array
+        items:
+          type: string
+        description: "Keys from research_data that need re-research"
+    state_update:
+      set:
+        critic_feedback:
+          score: output.score
+          issues: output.issues
+          needs_retry: output.needs_retry
+          weak_subtopics: output.weak_subtopics
+        status: critiquing
+      increment:
+        retry_counts.critic_loop: 1
+    on_failure:
+      append:
+        errors:
+          agent: critic
+          message: output.error
+          timestamp: now()
+
+  # ── Writer ───────────────────────────────────────────────
+  writer:
+    input:
+      research_data:
+        type: object
+        description: "Full state.research_data map"
+      critic_feedback:
+        type: object
+        source: state.critic_feedback
+        description: "Issues and weak spots to caveat in the report"
+      query:
+        type: string
+        source: state.query
+        description: "Original query for framing the report"
+    output:
+      final_report:
+        type: string
+        minLength: 200
+        maxLength: 50000
+    state_update:
+      set:
+        final_report: output.final_report
+        status: complete
+    on_failure:
+      set:
+        status: failed
+      append:
+        errors:
+          agent: writer
+          message: output.error
+          timestamp: now()
+
+# --------
+# GRAPH
+# --------
+graph:
+  start: planner
+
+  # ── Terminal States ──────────────────────────────────────
+  terminals:
+    end:
+      status: complete
+    failed:
+      status: failed
+
+  nodes:
+
+    # ── Planner ────────────────────────────────────────────
+    planner:
+      on_success:
+        next: researcher_map
+      on_failure:
+        next: failed
+        state_update:
+          set:
+            status: failed
+
+    # ── Researcher Map ─────────────────────────────────────
+    researcher_map:
+      type: parallel_map
+      foreach:
+        # First pass: use all subtopics
+        # Retry pass: use only weak_subtopics if populated
+        source: |
+          state.critic_feedback.weak_subtopics
+            AND len(state.critic_feedback.weak_subtopics) > 0
+          ? state.critic_feedback.weak_subtopics
+          : state.subtopics
+      item_input:
+        subtopic: item
+        cycle: "state.retry_counts.critic_loop + 1"
+      concurrency:
+        max_parallel: 5
+        timeout_per_item_seconds: 20
+      on_item_failure:
+        strategy: continue          # don't block on one bad subtopic
+        state_update:
+          append:
+            errors:
+              agent: researcher
+              message: item.error
+              timestamp: now()
+              subtopic: item.key
+      on_all_failed:
+        next: failed                # only fail if every subtopic failed
+      on_success:
+        next: critic
+
+    # ── Critic ─────────────────────────────────────────────
+    critic:
+      on_success:
+        condition:
+          # Hard fail — too many retries
+          - if: "state.retry_counts.critic_loop >= 3"
+            then: writer             # best effort, move on
+            note: "Max retries hit, writing with available data"
+
+          # Good enough to write
+          - if: "state.critic_feedback.score >= 0.7"
+            then: writer
+
+          # Low but not catastrophic — targeted retry
+          - if: >
+              state.critic_feedback.score >= 0.4
+              AND state.critic_feedback.score < 0.7
+              AND state.critic_feedback.needs_retry == true
+            then: researcher_map
+            note: "Targeted retry on weak_subtopics only"
+
+          # Catastrophic score — full retry
+          - if: >
+              state.critic_feedback.score < 0.4
+              AND state.retry_counts.critic_loop < 3
+            then: researcher_map
+            note: "Full re-research, all subtopics"
+            state_update:
+              set:
+                critic_feedback.weak_subtopics: []  # clears targeted list, forces full pass
+
+      on_failure:
+        next: writer                 # don't block writing if critic errors
+        state_update:
+          append:
+            errors:
+              agent: critic
+              message: output.error
+              timestamp: now()
+
+    # ── Writer ─────────────────────────────────────────────
+    writer:
+      on_success:
+        next: end
+        state_update:
+          set:
+            status: complete
+      on_failure:
+        next: failed
+        state_update:
+          set:
+            status: failed
+          append:
+            errors:
+              agent: writer
+              message: output.error
+              timestamp: now()
+
+# ----------------------
+# TOOLS (DEFINED)
+# ----------------------
+tools:
+
+  web_search:
+    type: api
+    provider: tavily
+
+    # ── Input Schema ───────────────────────────────────────
+    input:
+      query:
+        type: string
+        minLength: 3
+        maxLength: 400
+        description: "Search query passed from researcher agent"
+      max_results:
+        type: integer
+        minimum: 1
+        maximum: 10
+        default: 5
+        description: "Number of results to return per search"
+      search_depth:
+        type: string
+        enum: [basic, advanced]
+        default: basic
+        description: "basic is faster/cheaper, advanced for retry cycles"
+      topic:
+        type: string
+        enum: [general, news]
+        default: general
+        description: "Use news for time-sensitive queries"
+      include_domains:
+        type: array
+        items:
+          type: string
+        default: []
+        description: "Whitelist specific domains if needed"
+      exclude_domains:
+        type: array
+        items:
+          type: string
+        default: []
+        description: "Block low-quality or irrelevant domains"
+
+    # ── Output Schema ──────────────────────────────────────
+    output:
+      results:
+        type: array
+        minItems: 0
+        maxItems: 10
+        items:
+          type: object
+          required: [url, content, score]
+          properties:
+            url:
+              type: string
+              format: uri
+            title:
+              type: string
+            content:
+              type: string
+              description: "Extracted page content or snippet"
+            score:
+              type: number
+              format: float
+              minimum: 0
+              maximum: 1
+              description: "Tavily relevance score — filter below 0.5"
+            published_date:
+              type: string
+              format: date
+              description: "Populated for news topic searches"
+      query_used:
+        type: string
+        description: "Actual query sent to Tavily after normalization"
+      search_depth_used:
+        type: string
+        enum: [basic, advanced]
+
+    # ── Reliability ────────────────────────────────────────
+    reliability:
+      timeout_seconds: 15
+      retry:
+        max_attempts: 2
+        backoff: exponential
+        retry_on: [timeout, 429, 500, 503]
+      rate_limit:
+        max_concurrent: 3             # caps parallel researcher calls
+        requests_per_minute: 20
+
+    # ── Caching ────────────────────────────────────────────
+    cache:
+      enabled: true
+      ttl_seconds: 3600               # 1hr — avoids redundant retry calls
+      key_fields: [query, search_depth, topic]  # cache is query-scoped
+
+    # ── Cost Controls ──────────────────────────────────────
+    cost:
+      track: true
+      alert_threshold_usd: 1.00       # warn if single run exceeds $1
+      budget_cap_usd: 5.00            # hard stop across full pipeline run
+
+# ----------------------
+# GLOBAL CONSTRAINTS
+# ----------------------
+constraints:
+
+  # ── Timeout Hierarchy ──────────────────────────────────
+  timeouts:
+    pipeline_seconds: 300           # hard ceiling for entire run
+    agents:
+      planner_seconds: 30
+      researcher_seconds: 45        # per instance in parallel map
+      critic_seconds: 60
+      writer_seconds: 90            # longest — generating full report
+    tools:
+      web_search_seconds: 15        # already in tools section, enforced here too
+    on_timeout:
+      agent: fail_node              # fail the specific node, trigger on_failure edge
+      pipeline: fail                # hard stop entire pipeline, set status: failed
+
+  # ── Retry Limits ───────────────────────────────────────
+  retries:
+    critic_loop:
+      max: 3                        # reconciles with graph retry_counts.critic_loop
+    per_subtopic:
+      max: 2                        # reconciles with retry_counts.per_subtopic
+    tool:
+      max: 2                        # reconciles with tools.reliability.retry
+    backoff:
+      strategy: exponential
+      base_seconds: 2
+      max_seconds: 30
+    on_max_exceeded:
+      critic_loop: proceed_to_writer   # best effort
+      per_subtopic: skip_and_continue  # don't block whole map
+      tool: fail_node
+
+  # ── Concurrency ────────────────────────────────────────
+  concurrency:
+    max_parallel_agents: 5          # pipeline-level cap
+    max_parallel_tool_calls: 3      # reconciles with tools.rate_limit.max_concurrent
+    queue_strategy: fifo
+    on_capacity_exceeded: queue     # queue rather than reject
+
+  # ── Token Budget ───────────────────────────────────────
+  token_budget:
+    per_agent:
+      planner: 2000
+      researcher: 3000              # per instance
+      critic: 4000                  # sees full research_data
+      writer: 8000                  # largest — full report generation
+    total_pipeline: 40000
+    on_budget_exceeded:
+      agent: truncate_input         # trim oldest/lowest-scored sources first
+      pipeline: fail
+
+  # ── Cost Controls ──────────────────────────────────────
+  cost:
+    currency: usd
+    per_run_alert_usd: 1.00
+    per_run_cap_usd: 5.00           # reconciles with tools.cost.budget_cap_usd
+    on_cap_exceeded: fail           # hard stop, don't silently overspend
+
+  # ── Input Validation ───────────────────────────────────
+  validation:
+    enforce_state_schema: strict    # reject any state mutation that violates schema
+    enforce_agent_contracts: strict # reject output that violates agent output schema
+    on_violation:
+      strategy: fail_node
+      log: true
+
+  # ── Observability ──────────────────────────────────────
+  observability:
+    log_level: info                 # debug | info | warn | error
+    trace:
+      enabled: true
+      include:
+        - agent_inputs
+        - agent_outputs
+        - state_diffs               # log what changed in state after each node
+        - tool_calls
+    metrics:
+      enabled: true
+      track:
+        - pipeline_duration_ms
+        - per_agent_duration_ms
+        - retry_counts
+        - token_usage
+        - tool_call_count
+        - cost_usd
+
+  # ── Environment Overrides ──────────────────────────────
+  environments:
+    dev:
+      timeouts:
+        pipeline_seconds: 600       # more lenient for debugging
+      cost:
+        per_run_cap_usd: 1.00
+      observability:
+        log_level: debug
+    prod:
+      timeouts:
+        pipeline_seconds: 300
+      cost:
+        per_run_cap_usd: 5.00
+      observability:
+        log_level: info
+
+# ----------------------
+# FAILURE HANDLING
+# ----------------------
+failure_handling:
+
+  # ── Global Policy ──────────────────────────────────────
+  global:
+    on_unhandled_error:
+      action: fail_pipeline
+      state_update:
+        set:
+          status: failed
+        append:
+          errors:
+            agent: system
+            message: error.message
+            timestamp: now()
+    on_state_mutation_failure:
+      action: rollback              # revert to last valid state snapshot
+      then: fail_pipeline
+    cascade_threshold:
+      max_failed_agents: 3          # fail pipeline if 3+ agents fail in one run
+      action: fail_pipeline
+
+  # ── Planner ────────────────────────────────────────────
+  planner:
+    on_empty_subtopics:
+      action: retry
+      max_attempts: 2
+      prompt_hint: "Return at least 2 distinct subtopics"
+      on_retry_exhausted:
+        action: fail_pipeline
+        reason: "Cannot proceed without subtopics"
+
+    on_malformed_output:
+      action: retry
+      max_attempts: 2
+      on_retry_exhausted:
+        action: fail_pipeline
+
+    on_timeout:
+      action: fail_pipeline         # planner is blocking, can't skip
+
+    on_llm_refusal:
+      action: fail_pipeline
+      reason: "Query may be out of scope or unsafe"
+      state_update:
+        set:
+          status: failed
+
+  # ── Researcher ─────────────────────────────────────────
+  researcher:
+    on_tool_failure:
+      action: retry
+      max_attempts: 2
+      backoff: exponential
+      on_retry_exhausted:
+        action: skip_subtopic       # don't block whole map on one bad subtopic
+        state_update:
+          append:
+            errors:
+              agent: researcher
+              message: error.message
+              timestamp: now()
+              subtopic: input.subtopic
+
+    on_malformed_output:
+      action: retry
+      max_attempts: 1
+      on_retry_exhausted:
+        action: skip_subtopic
+
+    on_timeout:
+      action: skip_subtopic         # per-instance timeout, not pipeline-blocking
+      state_update:
+        append:
+          errors:
+            agent: researcher
+            message: "Timeout exceeded"
+            timestamp: now()
+            subtopic: input.subtopic
+
+    on_empty_results:
+      action: retry
+      max_attempts: 2
+      escalate_search_depth: true   # upgrade basic → advanced on retry
+      on_retry_exhausted:
+        action: skip_subtopic
+
+    # Partial failure policy for parallel map
+    partial_failure:
+      min_successful_ratio: 0.5     # need at least 50% subtopics to proceed
+      on_below_threshold:
+        action: fail_pipeline
+        reason: "Insufficient research data to produce quality report"
+      on_above_threshold:
+        action: proceed             # continue to critic with available data
+        state_update:
+          append:
+            errors:
+              agent: researcher
+              message: "Partial research — some subtopics skipped"
+              timestamp: now()
+
+  # ── Critic ─────────────────────────────────────────────
+  critic:
+    on_malformed_output:
+      action: retry
+      max_attempts: 2
+      on_retry_exhausted:
+        action: proceed_to_writer   # don't block writing if critic is broken
+        state_update:
+          set:
+            critic_feedback:
+              score: 0.5            # neutral fallback score
+              issues: []
+              needs_retry: false
+              weak_subtopics: []
+
+    on_timeout:
+      action: proceed_to_writer
+      state_update:
+        set:
+          critic_feedback:
+            score: 0.5
+            issues: ["Critic timed out — quality unverified"]
+            needs_retry: false
+            weak_subtopics: []
+
+    on_score_oscillation:
+      detect:
+        window: 2                   # last 2 critic cycles
+        variance_threshold: 0.1     # score swinging ±0.1 = oscillating
+      action: proceed_to_writer
+      reason: "Score not converging — proceeding with best available data"
+
+    on_llm_refusal:
+      action: proceed_to_writer
+      state_update:
+        set:
+          critic_feedback:
+            score: 0.5
+            issues: ["Critic unavailable"]
+            needs_retry: false
+            weak_subtopics: []
+
+  # ── Writer ─────────────────────────────────────────────
+  writer:
+    on_malformed_output:
+      action: retry
+      max_attempts: 2
+      on_retry_exhausted:
+        action: fail_pipeline
+        reason: "Cannot produce valid report"
+
+    on_timeout:
+      strategy: save_partial        # save whatever was generated before timeout
+      state_update:
+        set:
+          final_report: output.partial_report
+          status: complete
+          errors:
+        append:
+          errors:
+            agent: writer
+            message: "Writer timed out — partial report saved"
+            timestamp: now()
+
+    on_token_limit_exceeded:
+      action: truncate_input
+      strategy: drop_lowest_scored_sources  # trim by Tavily score
+      then: retry
+      max_attempts: 1
+      on_retry_exhausted:
+        action: fail_pipeline
+
+    on_empty_output:
+      action: fail_pipeline
+      reason: "Empty report is unacceptable"
+
+  # ── Notifications ──────────────────────────────────────
+  notifications:
+    on_pipeline_failure:
+      log: true
+      include:
+        - status
+        - errors
+        - retry_counts
+        - pipeline_duration_ms
+    on_partial_success:
+      log: true
+      include:
+        - status
+        - errors
+        - final_report
